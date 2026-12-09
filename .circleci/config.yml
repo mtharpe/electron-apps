@@ -1,0 +1,40 @@
+version: 2.1
+description: Run Node unit tests and lint shell scripts for Electron Apps
+
+executors:
+  node:
+    docker:
+      - image: cimg/node:22.14
+  shellcheck:
+    docker:
+      - image: koalaman/shellcheck-alpine:stable
+
+jobs:
+  test:
+    executor: node
+    steps:
+      - checkout
+      - run:
+          name: Syntax-check JS files
+          command: |
+            find . -name '*.js' -not -path './.git/*' -not -path './node_modules/*' -print0 \
+              | xargs -0 -r -n1 node --check
+      - run:
+          name: Run unit test suite (node --test)
+          command: npm test
+
+  shellcheck:
+    executor: shellcheck
+    steps:
+      - checkout
+      - run:
+          name: Lint shell scripts
+          command: |
+            find . -name '*.sh' -not -path './.git/*' -not -path './node_modules/*' -print0 \
+              | xargs -0 -r -n1 shellcheck -S error
+
+workflows:
+  validate:
+    jobs:
+      - test
+      - shellcheck

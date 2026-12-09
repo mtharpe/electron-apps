@@ -12,6 +12,7 @@ banners. No browser required. Even Google sign-in works, which most wrappers can
 Ships with a set of apps ready to go; **[adding your own is one line](#add--change-a-service)**.
 
 <p>
+<a href="https://dl.circleci.com/status-badge/redirect/gh/mtharpe/electron-apps/tree/main"><img alt="CircleCI" src="https://dl.circleci.com/status-badge/img/gh/mtharpe/electron-apps/tree/main.svg?style=svg"></a>
 <img alt="Platform: macOS and Linux" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-informational">
 <img alt="Electron 42 (castlabs ECS)" src="https://img.shields.io/badge/Electron-42%20ECS-47848F?logo=electron&logoColor=white">
 <img alt="Widevine DRM supported" src="https://img.shields.io/badge/Widevine-supported-informational">
