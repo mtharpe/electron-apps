@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Prerequisites, checked before anything is built. Sourced by build-linux.sh and build.sh.
 #
 # Two kinds, treated differently:
