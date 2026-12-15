@@ -3,7 +3,7 @@
 // path-scoped app's boundary, so both are pinned here rather than left to inspection.
 const test = require('node:test');
 const assert = require('node:assert');
-const { hasSuffix, pathUnder, isGoogleSignInHop } = require('../lib/util');
+const { hasSuffix, pathUnder, isGoogleSignInHop, googleSurfaceAllowed } = require('../lib/util');
 
 test('hasSuffix accepts the domain and its subdomains', () => {
   assert.equal(hasSuffix('google.com', ['google.com']), true);
@@ -41,4 +41,27 @@ test('isGoogleSignInHop keeps the rest of YouTube out of the app', () => {
   assert.equal(isGoogleSignInHop(new URL('https://accounts.youtube.com/accounts%2f..%2fwatch')), false);
   assert.equal(isGoogleSignInHop(new URL('http://accounts.youtube.com/accounts/SetSID')), false);
   assert.equal(isGoogleSignInHop(new URL('https://accounts.youtube.com.evil.com/accounts/SetSID')), false);
+});
+
+// Messenger (www.facebook.com) is the case that matters: a sites.google.com or
+// script.google.com link in a chat must go to the browser, while Google's own apps keep
+// their whole product surface in-app exactly as before.
+test('googleSurfaceAllowed keeps google.com content out of a non-Google app', () => {
+  assert.equal(googleSurfaceAllowed('sites.google.com', 'www.facebook.com'), false);
+  assert.equal(googleSurfaceAllowed('script.google.com', 'www.facebook.com'), false);
+  assert.equal(googleSurfaceAllowed('mail.google.com', 'www.facebook.com'), false);
+  assert.equal(googleSurfaceAllowed('google.com.evil.com', 'www.facebook.com'), false);
+  assert.equal(googleSurfaceAllowed('google.com', 'app.tidal.com'), false);
+});
+
+test('googleSurfaceAllowed keeps Google\'s hosts first-party for a Google app', () => {
+  assert.equal(googleSurfaceAllowed('google.com', 'mail.google.com'), true);
+  assert.equal(googleSurfaceAllowed('sites.google.com', 'calendar.google.com'), true);
+  assert.equal(googleSurfaceAllowed('gstatic.com', 'messages.google.com'), true);
+  assert.equal(googleSurfaceAllowed('SITES.GOOGLE.COM', 'MAIL.GOOGLE.COM'), true);
+});
+
+test('googleSurfaceAllowed does not match a non-Google app that merely names one', () => {
+  assert.equal(googleSurfaceAllowed('mail.google.com', 'google.com.evil.com'), false);
+  assert.equal(googleSurfaceAllowed('mail.google.com', 'notgoogle.com'), false);
 });
