@@ -45,6 +45,9 @@
   const sigs = new Map(); // href -> last cheap row signature
   const parsed = new Map(); // href -> last readRow result, or null when read
   let primed = false;
+  // Conversation hrefs in the last scan. A row that scrolled out of the virtualised list
+  // cannot be re-armed or cleared from the DOM, so it must not keep anyPending() true.
+  let rendered = new Set();
 
   const shown = (el) => el.getBoundingClientRect().width > 1 && !el.closest('[aria-hidden="true"]');
   const leaves = (row) => Array.from(row.querySelectorAll('span, div'))
@@ -228,6 +231,7 @@
         }
       }
     });
+    rendered = present;
     // The list virtualises rows that scroll out; their parsed state would only grow. `seen` is
     // kept for them (bounded at SEEN_MAX) so returning rows aren't mistaken for new arrivals.
     for (const href of sigs.keys()) if (!present.has(href)) sigs.delete(href);
@@ -271,7 +275,12 @@
 
   const anyPending = () => {
     let pending = false;
-    chats.forEach((c) => { if (c.pending || c.unannounced) pending = true; });
+    chats.forEach((c, href) => {
+      // Only count an unannounced chat while its row can still convert it to pending (the
+      // same condition the scan loop uses); otherwise a chat whose row scrolled out would
+      // hold the fast cadence forever, even hidden.
+      if (c.pending || (c.unannounced && rendered.has(href) && seen.has(href))) pending = true;
+    });
     return pending;
   };
 
