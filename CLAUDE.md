@@ -400,10 +400,9 @@ Design points that are load-bearing, not incidental:
   but not the CLI: Vanilla OS had gnome-keyring running and `gi` Secret loadable, no
   `secret-tool` — so SSO had silently been off there all along. Both libsecret paths use
   the same attributes and read each other's item.
-  Only libsecret is verified on real hardware here (the python path on Vanilla OS); kwallet and keychain are written to spec
-  and made safe by the round-trip, which never reports success it didn't observe (macOS note:
-  the `security -w` key is briefly visible in `ps` — a stdin path would be better once someone
-  can verify it on real macOS).
+  Libsecret (plus the python path on Vanilla OS) and macOS Keychain (via `security -i` stdin so
+  the key never appears in `ps`) are verified on real hardware; kwallet is written to spec and
+  made safe by the round-trip, which never reports success it didn't observe.
 - **Key creation is serialised by a lock file** (`<storeDir>/.key-create.lock`, `O_EXCL`).
   Store-then-read-back alone does not converge: apps starting a few hundred ms apart each
   store their own key and read it back before the next one's store lands, so each keeps a
