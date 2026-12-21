@@ -169,7 +169,8 @@ icon_theme_name() {
     t="$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null | tr -d "'" || true)"
   fi
   if [ -z "$t" ] && [ -f "$HOME/.config/kdeglobals" ]; then
-    t="$(sed -n 's/^Theme=//p' "$HOME/.config/kdeglobals" 2>/dev/null | head -1 || true)"
+    # Read Theme= specifically under [Icons]; other sections ([Sound], [KDE]) also have Theme=.
+    t="$(awk '/^\[Icons\]/{s=1;next} /^\[/{s=0} s && /^Theme=/{sub(/^Theme=/,""); print; exit}' "$HOME/.config/kdeglobals" 2>/dev/null || true)"
   fi
   [ -n "$t" ] && echo "$t" || echo hicolor
 }
@@ -262,9 +263,10 @@ def declared_dirs(t):
 def walked_dirs(root):
     """Fallback for a theme with no usable index.theme: look at what is actually there."""
     subs, seen = [], set()
-    for dirpath, _, _ in os.walk(root, followlinks=True):
+    for dirpath, dirnames, _ in os.walk(root, followlinks=True):
         real = os.path.realpath(dirpath)
-        if real in seen:          # a self-referential symlink would otherwise spin forever
+        if real in seen:          # prune in place so a self-referential symlink stops descending
+            dirnames[:] = []
             continue
         seen.add(real)
         rel = os.path.relpath(dirpath, root)
@@ -569,7 +571,10 @@ for entry in "${SELECTED[@]}"; do
     # Extract to a temporary file and copy only on a real difference: re-extracting an
     # unchanged icon should not leave a spurious working-tree change after every build.
     tmp_png="$(mktemp "$DIR/icons/png/.$icon.XXXXXX")"
-    extract_icns_png "$icns" "$tmp_png"
+    if ! extract_icns_png "$icns" "$tmp_png"; then
+      rm -f "$tmp_png"
+      exit 1
+    fi
     if [ -f "$png" ] && cmp -s "$tmp_png" "$png"; then
       rm -f "$tmp_png"
     else

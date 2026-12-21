@@ -20,14 +20,16 @@
 
 PREREQ_REQUIRED_NODE="22.12.0"
 
-# "1" if version $1 >= version $2 (dotted numeric).
+# "0" (true) if version $1 >= version $2 (dotted numeric; pre-release/distro suffixes stripped).
 prereq_version_ge() {
-  local a b i
-  IFS=. read -r -a a <<< "$1"
-  IFS=. read -r -a b <<< "$2"
+  local v1="${1%%-*}" v2="${2%%-*}" a b i av bv
+  IFS=. read -r -a a <<< "$v1"
+  IFS=. read -r -a b <<< "$v2"
   for i in 0 1 2; do
-    [ "${a[$i]:-0}" -gt "${b[$i]:-0}" ] && return 0
-    [ "${a[$i]:-0}" -lt "${b[$i]:-0}" ] && return 1
+    av="${a[$i]:-0}"; av="${av%%[!0-9]*}"; av="${av:-0}"
+    bv="${b[$i]:-0}"; bv="${bv%%[!0-9]*}"; bv="${bv:-0}"
+    [ "$av" -gt "$bv" ] && return 0
+    [ "$av" -lt "$bv" ] && return 1
   done
   return 0
 }
