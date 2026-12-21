@@ -16,14 +16,16 @@
   .\build-win.ps1 -List             # show available apps
   .\build-win.ps1 -Uninstall keep   # remove installed app(s), preserving logins
 #>
-[CmdletBinding()]
+# Non-switch parameters bind positionally in declaration order unless disabled here, which
+# would put the first app name into $Arch and the second into $InstallRoot.
+[CmdletBinding(PositionalBinding = $false)]
 param(
   [switch]$All,
   [switch]$List,
   [switch]$Uninstall,
   [string]$Arch = '',
   [string]$InstallRoot = '',
-  [Parameter(ValueFromRemainingArguments = $true)]
+  [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
   [string[]]$Names = @()
 )
 
@@ -178,13 +180,16 @@ if ($Uninstall) {
     if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force }
     # Remove per-user protocol handler registration if present.
     if ($s.Handlers) {
+      $aumid = if ($s.BundleId) { $s.BundleId } else { "com.electron-apps.$($s.Slug)" }
       foreach ($part in $s.Handlers.Split(',')) {
         if ($part -match '^\s*([A-Za-z][A-Za-z0-9+.-]*)\s*=') {
           $scheme = $Matches[1].ToLowerInvariant()
-          $progId = "$($s.BundleId).$scheme"
+          $progId = "$aumid.$scheme"
           Remove-Item -LiteralPath "HKCU:\Software\Classes\$progId" -Recurse -Force -ErrorAction SilentlyContinue
         }
       }
+      Remove-Item -LiteralPath "HKCU:\Software\ElectronApps\$($s.Slug)" -Recurse -Force -ErrorAction SilentlyContinue
+      Remove-ItemProperty -LiteralPath 'HKCU:\Software\RegisteredApplications' -Name $s.Name -ErrorAction SilentlyContinue
     }
   }
   Write-Host '==> Uninstalled. Per-account logins in %APPDATA%\<App Name> were left in place.'
@@ -252,9 +257,12 @@ if (-not (Test-Path -LiteralPath $StagedZip)) {
 # Build a minimal PNG-wrapped .ico file (supported natively since Windows Vista) using Node,
 # avoiding any ImageMagick/Python requirement on Windows.
 function Convert-PngToIco([string]$PngPath, [string]$IcoPath) {
-  & node -e '
+  # Run from a temp .js file rather than `node -e`: Windows PowerShell 5.1 does not escape
+  # embedded double quotes when composing a native command line, so a single-quoted program
+  # containing `"` reaches node mangled.
+  $js = @'
 const fs = require("fs");
-const png = fs.readFileSync(process.argv[1]);
+const png = fs.readFileSync(process.argv[2]);
 if (png.length < 24 || png.readUInt32BE(0) !== 0x89504e47) process.exit(1);
 const w = png.readUInt32BE(16), h = png.readUInt32BE(20);
 const hdr = Buffer.alloc(22);
@@ -269,9 +277,18 @@ hdr.writeUInt16LE(1, 10);   // planes
 hdr.writeUInt16LE(32, 12);  // bpp
 hdr.writeUInt32LE(png.length, 14);
 hdr.writeUInt32LE(22, 18);  // offset
-fs.writeFileSync(process.argv[2], Buffer.concat([hdr, png]));
-' $PngPath $IcoPath
-  if ($LASTEXITCODE -ne 0) { throw "Failed to convert $PngPath to .ico" }
+fs.writeFileSync(process.argv[3], Buffer.concat([hdr, png]));
+'@
+  $jsPath = Join-Path ([System.IO.Path]::GetTempPath()) ("electron-apps-ico-" + [Guid]::NewGuid().ToString('N') + ".js")
+  $code = 1
+  try {
+    [System.IO.File]::WriteAllText($jsPath, $js, [System.Text.UTF8Encoding]::new($false))
+    & node $jsPath $PngPath $IcoPath
+    $code = $LASTEXITCODE
+  } finally {
+    Remove-Item -LiteralPath $jsPath -Force -ErrorAction SilentlyContinue
+  }
+  if ($code -ne 0) { throw "Failed to convert $PngPath to .ico" }
 }
 
 # Stamp a Start Menu shortcut (.lnk) with System.AppUserModel.ID so Windows Toast
@@ -377,7 +394,10 @@ try {
       single   = $s.Single
       live     = $s.Live
     }
-    ($cfgObj | ConvertTo-Json -Compress) | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
+    # Write UTF-8 without a BOM explicitly: Windows PowerShell 5.1's `-Encoding UTF8` emits
+    # one, and Node's JSON.parse (lib/config.js) rejects it.
+    $cfgJson = $cfgObj | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($ConfigFile, $cfgJson, [System.Text.UTF8Encoding]::new($false))
 
     & npx electron-packager . $s.Name --platform=win32 --arch=$Arch `
       --executable-name=$($s.Slug) --icon=$ico --app-version=1.0.0 `
@@ -404,19 +424,25 @@ try {
 
     # Register declared URL scheme handlers under HKCU so Windows lists this app as a candidate.
     if ($s.Handlers) {
+      $capRoot = "HKCU:\Software\ElectronApps\$($s.Slug)\Capabilities"
+      New-Item -Path "$capRoot\URLAssociations" -Force | Out-Null
+      # ApplicationDescription is required for the app to appear under Settings > Default apps.
+      Set-ItemProperty -LiteralPath $capRoot -Name 'ApplicationName' -Value $s.Name
+      Set-ItemProperty -LiteralPath $capRoot -Name 'ApplicationDescription' -Value "$($s.Name) web app"
+      New-Item -Path 'HKCU:\Software\RegisteredApplications' -Force | Out-Null
+      Set-ItemProperty -LiteralPath 'HKCU:\Software\RegisteredApplications' -Name $s.Name -Value "Software\ElectronApps\$($s.Slug)\Capabilities"
       foreach ($part in $s.Handlers.Split(',')) {
         if ($part -match '^\s*([A-Za-z][A-Za-z0-9+.-]*)\s*=') {
           $scheme = $Matches[1].ToLowerInvariant()
           $progId = "$aumid.$scheme"
-          $cmdKey = "HKCU:\Software\Classes\$progId\shell\open\command"
+          $progKey = "HKCU:\Software\Classes\$progId"
+          $cmdKey = "$progKey\shell\open\command"
           New-Item -Path $cmdKey -Force | Out-Null
-          Set-ItemProperty -LiteralPath "HKCU:\Software\Classes\$progId" -Name '(default)' -Value "$($s.Name) ($scheme)"
+          Set-ItemProperty -LiteralPath $progKey -Name '(default)' -Value "$($s.Name) ($scheme)"
+          # Without `URL Protocol` Windows does not treat the ProgID as a protocol handler.
+          Set-ItemProperty -LiteralPath $progKey -Name 'URL Protocol' -Value ''
           Set-ItemProperty -LiteralPath $cmdKey -Name '(default)' -Value "`"$exePath`" `"%1`""
-          $capKey = "HKCU:\Software\ElectronApps\$($s.Slug)\Capabilities\URLAssociations"
-          New-Item -Path $capKey -Force | Out-Null
-          Set-ItemProperty -LiteralPath $capKey -Name $scheme -Value $progId
-          New-Item -Path 'HKCU:\Software\RegisteredApplications' -Force | Out-Null
-          Set-ItemProperty -LiteralPath 'HKCU:\Software\RegisteredApplications' -Name $s.Name -Value "Software\ElectronApps\$($s.Slug)\Capabilities"
+          Set-ItemProperty -LiteralPath "$capRoot\URLAssociations" -Name $scheme -Value $progId
         }
       }
     }
