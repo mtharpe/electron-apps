@@ -47,7 +47,10 @@
     // fields carry the engine's real version, which real Chrome does too. A `<major>.0.0.0`
     // stand-in here is exactly the kind of impossible-chrome tell the stealth layer exists
     // to avoid.
-    const fullVersionList = brands.map((b) => ({ brand: b.brand, version: CHROME_FULL }));
+    const fullVersionList = brands.map((b) => ({
+      brand: b.brand,
+      version: b.brand === 'Not.A/Brand' ? b.version + '.0.0.0' : CHROME_FULL,
+    }));
     const uaData = {
       brands,
       mobile: false,
@@ -165,12 +168,6 @@
     //     Set iteration is insertion order, so the oldest entry is evicted first.
     const SHOWN_MAX = 50;
     const shown = new Set();
-    // Set for a moment when a banner we saw is clicked, so the page's own click handler can
-    // bring its window back by calling window.focus() (7c). Deliberately short-lived and
-    // consumed on use: a page calling window.focus() at any other time must not raise the
-    // OS window, which is what made the old `!document.hasFocus()` gate a focus-steal.
-    const CLICK_GRACE_MS = 2000;
-    let clickUntil = 0;
     if (window.Notification) {
       window.Notification = new Proxy(window.Notification, {
         construct(target, argList, newTarget) {
@@ -191,31 +188,12 @@
               notif.addEventListener('error', release);
               notif.addEventListener('click', () => {
                 release();
-                clickUntil = Date.now() + CLICK_GRACE_MS;
                 try { ipc.send('notification-focus', 'page'); } catch (e) {}
               });
               ipc.send('notification-posted');
             } catch (e) {}
           }
           return notif;
-        },
-      });
-    }
-
-    // 7c) Linux: a page asks for its window back by calling window.focus() from its own
-    //     notification click handler. That call cannot raise the OS window from a renderer,
-    //     so forward it -- but ONLY while a click we just observed is still fresh. The old
-    //     `!document.hasFocus()` test let any backgrounded page raise the window whenever it
-    //     focused itself; the click flag ties the raise to an actual banner click. A Proxy,
-    //     like 7a, so the function still reads as native.
-    if (!IS_MAC && ipc && typeof window.focus === 'function') {
-      window.focus = new Proxy(window.focus, {
-        apply(target, thisArg, args) {
-          if (Date.now() < clickUntil) {
-            clickUntil = 0; // one click raises once, however many focus() calls follow
-            try { ipc.send('notification-focus', 'window.focus'); } catch (e) {}
-          }
-          return Reflect.apply(target, thisArg, args);
         },
       });
     }
