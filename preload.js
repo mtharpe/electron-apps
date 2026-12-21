@@ -16,13 +16,14 @@
   // is exactly what Google's "browser may not be secure" check hunts for.
   const PLAT = ((typeof process !== 'undefined') && process.platform) || 'darwin';
   const IS_MAC = PLAT === 'darwin';
+  const IS_WIN = PLAT === 'win32';
   const ARCH = ((typeof process !== 'undefined') && process.arch) || 'arm64';
   // Client Hints spell architectures "x86"/"arm", not Node's "x64"/"arm64".
   const CH_ARCH = /^arm/.test(ARCH) ? 'arm' : 'x86';
-  const CH_PLATFORM = IS_MAC ? 'macOS' : 'Linux';
-  // Chrome reports a real macOS version here, but reports "" on Linux — matching that
-  // matters more than supplying a plausible-looking kernel version.
-  const CH_PLATFORM_VERSION = IS_MAC ? '14.4.1' : '';
+  const CH_PLATFORM = IS_MAC ? 'macOS' : IS_WIN ? 'Windows' : 'Linux';
+  // Chrome reports a real OS version on macOS and Windows (15.0.0 = Win 11), and "" on Linux
+  // — matching Chrome's convention matters more than supplying a kernel version.
+  const CH_PLATFORM_VERSION = IS_MAC ? '14.4.1' : IS_WIN ? '15.0.0' : '';
 
   const def = (obj, prop, getter) => {
     try { Object.defineProperty(obj, prop, { get: getter, configurable: true }); } catch (e) {}
@@ -73,9 +74,9 @@
   } catch (e) {}
 
   // 2b) navigator.platform — the legacy sibling of the above. Chrome reports "MacIntel" on
-  // macOS and "Linux x86_64" on Linux; Electron already reports the host value correctly,
-  // so this only pins it against anything that might overwrite it later.
-  try { def(navigator, 'platform', () => (IS_MAC ? 'MacIntel' : 'Linux ' + (CH_ARCH === 'arm' ? 'aarch64' : 'x86_64'))); } catch (e) {}
+  // macOS, "Win32" on Windows (even 64-bit/ARM64), and "Linux x86_64"/"Linux aarch64" on Linux.
+  const LEGACY_PLATFORM = IS_MAC ? 'MacIntel' : IS_WIN ? 'Win32' : 'Linux ' + (CH_ARCH === 'arm' ? 'aarch64' : 'x86_64');
+  try { def(navigator, 'platform', () => LEGACY_PLATFORM); } catch (e) {}
 
   // 3) window.chrome — real Chrome exposes a rich object; Electron's is sparse/absent.
   try {

@@ -181,6 +181,7 @@ PACKAGER_IGNORES=(
   "/build"
   "/icons"
   "\.sh$"
+  "\.ps1$"
   "\.md$"
   "^/docs($|/)"
   "^/services\.conf$"

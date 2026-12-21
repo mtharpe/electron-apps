@@ -25,11 +25,12 @@ desktop app, is what most of `lib/` and `preload.js` are for.
 
 | File | Role |
 |---|---|
-| `services.conf` | **The app list.** `name \| icon \| url \| bundle-id \| categories \| related \| drm \| paths \| handlers \| single` — the last five optional. The header comment documents each field. Read by both installers. |
-| `select-services.sh` | Turns user input (names, menu numbers, `--all`) into the set to build. Shared by both installers. |
-| `prereqs.sh` | `ensure_prereqs`: checks node/npm/curl/python3 (required) and rsvg-convert + a keyring client (optional), and offers to install what is missing via the system package manager — asks first; `INSTALL_PREREQS=1`/`0` to decide in scripts. Image-based hosts get the command instead. Shared by both installers. |
+| `services.conf` | **The app list.** `name \| icon \| url \| bundle-id \| categories \| related \| drm \| paths \| handlers \| single \| live` — the last six optional. The header comment documents each field. Read by all three installers. |
+| `select-services.sh` | Turns user input (names, menu numbers, `--all`) into the set to build. Shared by the macOS and Linux installers. |
+| `prereqs.sh` | `ensure_prereqs`: checks node/npm/curl/python3 (required) and rsvg-convert + a keyring client (optional), and offers to install what is missing via the system package manager — asks first; `INSTALL_PREREQS=1`/`0` to decide in scripts. Image-based hosts get the command instead. Shared by the macOS and Linux installers. |
 | `build-linux.sh` | Linux: package, install under `$PREFIX`, write `.desktop` + icon ladder, resolve the icon theme. |
-| `build.sh` | macOS: package, install to `~/Applications`, ad-hoc codesign. Dispatches to `build-linux.sh` on Linux. |
+| `build.sh` | macOS: package, install to `~/Applications` (or `$INSTALL_DIR`), register URL handlers in `Info.plist`, ad-hoc codesign. Dispatches to `build-linux.sh` on Linux. |
+| `build-win.ps1` | Windows: package, generate `.ico` from `icons/png/`, install under `%LOCALAPPDATA%\Programs\electron-apps`, create Start Menu shortcuts with `AppUserModelId`, register URL handlers under `HKCU`. |
 | `main.js` | Entry point only: creates the windows, wires the modules together, owns the app lifecycle. ~572 lines. |
 | `lib/config.js` | This app's identity, read from `app-config.json`. `ROOT` is here — modules under `lib/` must resolve bundled files against it, not `__dirname`. |
 | `lib/util.js` | `wait`, `logRecovery`, `hasSuffix`, `pathUnder`. Depends on nothing. |
@@ -402,8 +403,11 @@ Design points that are load-bearing, not incidental:
   `secret-tool` — so SSO had silently been off there all along. Both libsecret paths use
   the same attributes and read each other's item.
   Libsecret (plus the python path on Vanilla OS) and macOS Keychain (via `security -i` stdin so
-  the key never appears in `ps`) are verified on real hardware; kwallet is written to spec and
-  made safe by the round-trip, which never reports success it didn't observe.
+  the key never appears in `ps`) are verified on real hardware; kwallet and Windows DPAPI
+  (`ProtectedData`, `CurrentUser` scope) are written to spec and made safe by the round-trip,
+  which never reports success it didn't observe. Non-Google apps call `initLazy()` so apps that
+  never touch Google auth (Messenger, Apple Music) never spawn a keyring process or watch
+  `sessions/`, while apps with "Continue with Google" (Tidal) initialize on demand.
 - **Key creation is serialised by a lock file** (`<storeDir>/.key-create.lock`, `O_EXCL`).
   Store-then-read-back alone does not converge: apps starting a few hundred ms apart each
   store their own key and read it back before the next one's store lands, so each keeps a
