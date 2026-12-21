@@ -47,7 +47,10 @@
     // fields carry the engine's real version, which real Chrome does too. A `<major>.0.0.0`
     // stand-in here is exactly the kind of impossible-chrome tell the stealth layer exists
     // to avoid.
-    const fullVersionList = brands.map((b) => ({ brand: b.brand, version: CHROME_FULL }));
+    const fullVersionList = brands.map((b) => ({
+      brand: b.brand,
+      version: b.brand === 'Not.A/Brand' ? b.version + '.0.0.0' : CHROME_FULL,
+    }));
     const uaData = {
       brands,
       mobile: false,
@@ -125,7 +128,9 @@
     let seq = 0;
     const fire = (title, options) => {
       options = options || {};
-      if (!ipc) return;
+      const id = 'n' + (++seq);
+      const tag = String(options.tag || '');
+      if (!ipc) return { id, tag };
       // Forward the Notification `data` field alongside title/body. Web Notifications spec
       // requires data to be structured-cloneable, and Electron's IPC uses structured clone —
       // so a well-behaved page's data reaches the main process untouched. Probe with
@@ -135,11 +140,33 @@
       let data;
       try { structuredClone(options.data); data = options.data; } catch (e) { data = undefined; }
       ipc.send('mirror-notification', {
-        id: 'n' + (++seq),
+        id,
         title: String(title == null ? '' : title),
         body: String(options.body || ''),
-        tag: String(options.tag || ''),
+        tag,
+        silent: !!options.silent,
         data,
+      });
+      return { id, tag };
+    };
+
+    // Forward programmatic notif.close() (e.g. Messenger dismissing a banner when a chat is
+    // read on another device) so the main process closes any mirrored native banner and drops
+    // its app-icon badge. Only hooks explicit close(), never OS auto-dismiss, so a banner
+    // sliding into Notification Center does not clear an unread badge.
+    const hookClose = (notif, meta) => {
+      if (!ipc || !meta || typeof notif.close !== 'function') return;
+      let closed = false;
+      const origClose = notif.close;
+      Object.defineProperty(notif, 'close', {
+        configurable: true,
+        value: function () {
+          if (!closed) {
+            closed = true;
+            try { ipc.send('notification-closed', meta); } catch (e) {}
+          }
+          return origClose.apply(this, arguments);
+        },
       });
     };
 
@@ -165,21 +192,19 @@
     //     Set iteration is insertion order, so the oldest entry is evicted first.
     const SHOWN_MAX = 50;
     const shown = new Set();
-    // Set for a moment when a banner we saw is clicked, so the page's own click handler can
-    // bring its window back by calling window.focus() (7c). Deliberately short-lived and
-    // consumed on use: a page calling window.focus() at any other time must not raise the
-    // OS window, which is what made the old `!document.hasFocus()` gate a focus-steal.
-    const CLICK_GRACE_MS = 2000;
-    let clickUntil = 0;
     if (window.Notification) {
       window.Notification = new Proxy(window.Notification, {
         construct(target, argList, newTarget) {
-          if (IS_MAC) { try { fire(argList[0], argList[1]); } catch (e) {} }
+          let meta = null;
+          if (IS_MAC) { try { meta = fire(argList[0], argList[1]); } catch (e) {} }
           // `newTarget` preserves a subclass's prototype, so `x instanceof SubNotification`
           // still holds. Without it every construction was forced onto Notification itself.
           const notif = Reflect.construct(target, argList, newTarget || target);
-          if (!IS_MAC && ipc) {
+          if (IS_MAC && ipc && meta) {
+            try { hookClose(notif, meta); } catch (e) {}
+          } else if (!IS_MAC && ipc) {
             try {
+              meta = { id: 'n' + (++seq), tag: String((argList[1] && argList[1].tag) || '') };
               shown.add(notif);
               while (shown.size > SHOWN_MAX) {
                 const oldest = shown.values().next().value;
@@ -191,10 +216,10 @@
               notif.addEventListener('error', release);
               notif.addEventListener('click', () => {
                 release();
-                clickUntil = Date.now() + CLICK_GRACE_MS;
                 try { ipc.send('notification-focus', 'page'); } catch (e) {}
               });
-              ipc.send('notification-posted');
+              hookClose(notif, meta);
+              ipc.send('notification-posted', meta);
             } catch (e) {}
           }
           return notif;
@@ -202,34 +227,36 @@
       });
     }
 
-    // 7c) Linux: a page asks for its window back by calling window.focus() from its own
-    //     notification click handler. That call cannot raise the OS window from a renderer,
-    //     so forward it -- but ONLY while a click we just observed is still fresh. The old
-    //     `!document.hasFocus()` test let any backgrounded page raise the window whenever it
-    //     focused itself; the click flag ties the raise to an actual banner click. A Proxy,
-    //     like 7a, so the function still reads as native.
-    if (!IS_MAC && ipc && typeof window.focus === 'function') {
-      window.focus = new Proxy(window.focus, {
-        apply(target, thisArg, args) {
-          if (Date.now() < clickUntil) {
-            clickUntil = 0; // one click raises once, however many focus() calls follow
-            try { ipc.send('notification-focus', 'window.focus'); } catch (e) {}
-          }
-          return Reflect.apply(target, thisArg, args);
-        },
-      });
-    }
-
     // 7b) service-worker notifications — mirror, then call the ORIGINAL so the page's own
-    //     notification/sync logic still runs.
-    if (window.ServiceWorkerRegistration &&
-        ServiceWorkerRegistration.prototype &&
-        ServiceWorkerRegistration.prototype.showNotification) {
-      const origShow = ServiceWorkerRegistration.prototype.showNotification;
-      ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
-        try { fire(title, options); } catch (e) {}
-        try { return origShow.apply(this, arguments); } catch (e) { return Promise.resolve(); }
-      };
+    //     notification/sync logic still runs. Also hook close() on notifications returned by
+    //     getNotifications() so a page dismissing a tagged SW notification (e.g. Calendar
+    //     clearing a snoozed/dismissed reminder) tears down the mirrored banner and badge too.
+    if (window.ServiceWorkerRegistration && ServiceWorkerRegistration.prototype) {
+      if (ServiceWorkerRegistration.prototype.showNotification) {
+        const origShow = ServiceWorkerRegistration.prototype.showNotification;
+        ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
+          try { fire(title, options); } catch (e) {}
+          try { return origShow.apply(this, arguments); } catch (e) { return Promise.resolve(); }
+        };
+      }
+      if (ServiceWorkerRegistration.prototype.getNotifications) {
+        const origGet = ServiceWorkerRegistration.prototype.getNotifications;
+        ServiceWorkerRegistration.prototype.getNotifications = function () {
+          const p = origGet.apply(this, arguments);
+          if (!p || typeof p.then !== 'function') return p;
+          return p.then((list) => {
+            if (Array.isArray(list)) {
+              for (const n of list) {
+                try {
+                  const tag = n && typeof n.tag === 'string' ? n.tag : '';
+                  if (tag) hookClose(n, { id: '', tag });
+                } catch (e) {}
+              }
+            }
+            return list;
+          });
+        };
+      }
     }
   } catch (e) {}
 })();

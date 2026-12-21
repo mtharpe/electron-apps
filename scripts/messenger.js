@@ -19,7 +19,7 @@
   if (window.__messengerNotify) return;
   window.__messengerNotify = true;
 
-  const ROW = 'a[href*="/messages/t/"]';
+  const ROW = 'a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"]';
   // A change is held this long before it is announced, and dropped if the conversation was
   // read meanwhile -- on the phone, say. It also folds a quick run of messages into one.
   const SETTLE_MS = 3000;
@@ -116,8 +116,9 @@
 
   // This conversation is on screen in a visible window, focused or not (a second monitor), so
   // the user is reading it and there is nothing to announce.
+  const normPath = (p) => String(p || '').replace(/\/+$/, '');
   const chatOpen = (href) => document.visibilityState === 'visible'
-    && location.pathname === new URL(href, location.href).pathname;
+    && normPath(location.pathname) === normPath(new URL(href, location.href).pathname);
 
   const chat = (href) => {
     if (!chats.has(href)) chats.set(href, { pending: false, unannounced: false, since: 0, lastAt: 0, latest: null, banner: null });
@@ -140,9 +141,18 @@
     } catch (e) { /* a notification is a nicety; never break the page */ }
   };
 
-  // textContent length catches a new preview; the class and aria label catch read/unread,
-  // which changes styling and state without changing the message text. Neither runs layout.
-  const signature = (row) => row.textContent.length + '|' + (row.className || '') + '|' + (row.getAttribute('aria-label') || '');
+  // Cheap DOM-only signature (no layout): full text catches equal-length preview changes,
+  // img[alt] catches emoji-only messages, and descendant span classes catch bold/read-unread
+  // toggles that happen on inner nodes without changing the outer link's className.
+  const signature = (row) => {
+    const imgs = row.querySelectorAll('img[alt]');
+    let alts = '';
+    for (let i = 0; i < imgs.length; i++) alts += imgs[i].alt;
+    const spans = row.querySelectorAll('span');
+    let cls = '';
+    for (let i = 0; i < spans.length; i++) cls += spans[i].className + ';';
+    return row.textContent + '|' + alts + '|' + (row.className || '') + '|' + (row.getAttribute('aria-label') || '') + '|' + cls;
+  };
 
   const scan = () => {
     const now = Date.now();

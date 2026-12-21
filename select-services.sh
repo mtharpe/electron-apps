@@ -184,12 +184,15 @@ PACKAGER_IGNORES=(
   "\.md$"
   "^/docs($|/)"
   "^/services\.conf$"
+  "^/\.build-lock($|/)"
+  "^/\.circleci($|/)"
   "^/\.remember($|/)"
   "^/\.claude($|/)"
   "^/CLAUDE-SECURITY-[^/]*($|/)"
   "^/\.superpowers($|/)"
   "^/test($|/)"
   "^/\.gitignore$"
+  "^/package-lock\.json$"
   "^/node_modules/\.package-lock\.json$"   # npm's prune leftover, ~24 KB, unread at runtime
 )
 

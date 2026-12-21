@@ -40,7 +40,8 @@ desktop app, is what most of `lib/` and `preload.js` are for.
 | `lib/routing.js` | Whether a URL loads in-app or goes to the real browser, and how it gets there. Out-of-scope pages on a path-scoped app's own domain open in an in-app viewer window. |
 | `lib/handoff.js` | A link headed for the browser that another installed app claims opens in that app instead. Each app registers its claim in `<appData>/electron-apps/apps/<slug>.json` at startup. |
 | `lib/handlers.js` | Link schemes the app takes over, from `services.conf`'s `handlers` field (`mailto:` for Gmail). Resolves a scheme to an in-app URL; `openHandled`/`openWindow` open it, through an opener `main.js` registers so `routing.js` can use it without requiring `main.js`. |
-| `lib/notifications.js` | Native notifications and the web-notification mirror. |
+| `lib/notifications.js` | Native notifications, the web-notification mirror, and app-icon badging. |
+| `lib/badge.js` | Pure per-window unread notification badge counter (tag-deduped, focus/close cleared). Depends on nothing. |
 | `lib/recovery.js` | Retry after a failed navigation; reload after the machine wakes. |
 | `lib/window-restore.js` | Which account windows open at launch: "Open at launch" slots plus, while Reopen is on, the last session's. Per app, in `<userData>/restore.json` — not the shared `accounts.json`. Also persists each slot's zoom (and bounds, as a fallback when `window-place` has no record). |
 | `lib/window-place.js` | Monitor-aware window placement (X11 only): remembers the display and bounds per slot in `<userData>/window-place.json`; on Wayland the desktop positions windows and this only records. |
@@ -400,10 +401,9 @@ Design points that are load-bearing, not incidental:
   but not the CLI: Vanilla OS had gnome-keyring running and `gi` Secret loadable, no
   `secret-tool` — so SSO had silently been off there all along. Both libsecret paths use
   the same attributes and read each other's item.
-  Only libsecret is verified on real hardware here (the python path on Vanilla OS); kwallet and keychain are written to spec
-  and made safe by the round-trip, which never reports success it didn't observe (macOS note:
-  the `security -w` key is briefly visible in `ps` — a stdin path would be better once someone
-  can verify it on real macOS).
+  Libsecret (plus the python path on Vanilla OS) and macOS Keychain (via `security -i` stdin so
+  the key never appears in `ps`) are verified on real hardware; kwallet is written to spec and
+  made safe by the round-trip, which never reports success it didn't observe.
 - **Key creation is serialised by a lock file** (`<storeDir>/.key-create.lock`, `O_EXCL`).
   Store-then-read-back alone does not converge: apps starting a few hundred ms apart each
   store their own key and read it back before the next one's store lands, so each keeps a

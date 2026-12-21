@@ -15,8 +15,8 @@ const fs = require('fs');
 
 const sessionSync = require('./session-sync');
 const windowPlace = require('./lib/window-place');
-const { APP_NAME, APP_URL, APP_HOST, APP_ICON, IS_MAC, ACCOUNTS_DIR } = require('./lib/config');
-const { logRecovery } = require('./lib/util');
+const { cfg, APP_NAME, APP_URL, APP_HOST, APP_ICON, IS_MAC, ACCOUNTS_DIR } = require('./lib/config');
+const { logRecovery, isAppUrl, parseHostList } = require('./lib/util');
 const { createIdleReloader } = require('./lib/idle-reload');
 const { windows, focusWindow, getAccountsWindow, setAccountsWindow } = require('./lib/window-registry');
 const { CHROME_UA, STEALTH_WEBPREFS, spoofSession, whenWidevineReady } = require('./lib/chromium');
@@ -63,9 +63,11 @@ const IDLE_CHECK_MS = IDLE_RELOAD_MS
   : 60000;
 const MEMORY_LOG = process.env.ELECTRON_APPS_MEMORY_LOG === '1';
 
+const PATH_SCOPED = parseHostList(cfg.paths).length > 0;
 const idleReloader = createIdleReloader({
   windows,
   appUrl: APP_URL,
+  pathScoped: PATH_SCOPED,
   idleMs: IDLE_RELOAD_MS,
   log: logRecovery,
 });
@@ -143,10 +145,9 @@ function openAccountWindow(n) {
   // default, as before, when there is no saved place or its monitor is not connected.
   const place = windowPlace.savedPlace(n);
   // window-place only records on X11 (Wayland cannot position windows), so fall back to the
-  // bounds restore.json already keeps rather than always reopening maximized.
-  if (Object.keys(place).length === 0 && geometry && geometry.bounds
-      && ['x', 'y', 'width', 'height'].every((k) => Number.isFinite(geometry.bounds[k]))
-      && geometry.bounds.width > 0 && geometry.bounds.height > 0) {
+  // bounds restore.json already keeps rather than always reopening maximized — but only when
+  // those bounds still sit on a connected display, so undocking never places a window off-screen.
+  if (Object.keys(place).length === 0 && geometry && windowPlace.isBoundsVisible(geometry.bounds)) {
     Object.assign(place, geometry.bounds);
     place.__maximized = geometry.maximized !== false;
   }
@@ -205,7 +206,7 @@ function openAccountWindow(n) {
     if (win.isDestroyed() || !win.webContents || win.webContents.isDestroyed()) return;
     let href = '';
     try { href = win.webContents.getURL(); } catch (e) { return; }
-    if (!href.startsWith(APP_URL)) return;
+    if (!isAppUrl(href, APP_URL, PATH_SCOPED)) return;
     win.webContents.setZoomFactor(geometry.zoom);
     zoomApplied = true;
   };
@@ -224,10 +225,22 @@ function openAccountWindow(n) {
     // getNormalBounds() is the un-maximized rectangle — a maximized window's getBounds()
     // would restore to a maximized-sized window when maximize is turned off again.
     const normal = win.getNormalBounds();
+    // Only record zoom when the window is on the app's own page; closing a window while it
+    // sits on accounts.google.com or an error document would otherwise overwrite saved zoom
+    // with that page's default 1.0 factor.
+    const prev = getWindowGeometry(n);
+    let zoom = prev && typeof prev.zoom === 'number' ? prev.zoom : 1;
+    if (win.webContents && !win.webContents.isDestroyed()) {
+      try {
+        if (isAppUrl(win.webContents.getURL(), APP_URL, PATH_SCOPED)) {
+          zoom = win.webContents.getZoomFactor();
+        }
+      } catch (e) { /* keep prior zoom */ }
+    }
     noteWindowGeometry(n, {
       maximized: win.isMaximized(),
       bounds: { x: normal.x, y: normal.y, width: normal.width, height: normal.height },
-      zoom: win.webContents && !win.webContents.isDestroyed() ? win.webContents.getZoomFactor() : 1,
+      zoom,
     });
   };
   win.on('close', captureGeometry);
@@ -531,12 +544,14 @@ if (!gotSingleInstanceLock) {
       if (target) { openHandledWindow(1, target); return; }
       const link = handoff.linkFromArgv(argv, isFirstPartyUrl);
       if (link) { openHandedLink(link); return; }
-      // Prefer one of our OWN account windows. getAllWindows() also returns the Accounts
-      // window and any pop-out, and surfacing one of those on a second `gmail` click is not
-      // what the user asked for.
-      const open = [...windows.values()].filter((w) => w && !w.isDestroyed());
+      // Prefer the lowest-numbered open account window (Account 1 when open). Launch opens
+      // highest-slot-first so Account 1 ends up in front, so Map insertion order would
+      // otherwise pick the highest slot.
+      const open = [...windows.entries()]
+        .filter(([, w]) => w && !w.isDestroyed())
+        .sort((a, b) => a[0] - b[0]);
       if (open.length === 0) { openAccountWindow(nextFreeSlot()); return; }
-      focusWindow(open[0]);
+      focusWindow(open[0][1]);
     }).catch((e) => logRecovery('second-instance handling failed: ' + (e && e.message)));
   });
 
@@ -582,11 +597,11 @@ if (!gotSingleInstanceLock) {
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
-        // macOS keeps the process alive with zero windows. Reopen the same set a launch
-        // would: "Open at launch", plus last session's if Reopen is on. takeLaunchSlots()
-        // would consume that record, so read it without resetting it.
+        // macOS keeps the process alive with zero windows. Reopen the configured
+        // "Open at launch" slots (or Account 1 if none are checked), highest first so
+        // Account 1 ends up in front just like startup.
         const slots = getLaunchSlots();
-        (slots.length ? slots : [1]).forEach((n) => openAccountWindow(n));
+        (slots.length ? slots : [1]).slice().reverse().forEach((n) => openAccountWindow(n));
       }
     });
 

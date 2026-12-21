@@ -121,7 +121,11 @@ const KEYRING_BACKENDS = [
   {
     name: 'keychain', // macOS
     lookup: () => runTool('security', ['find-generic-password', '-s', KC_SERVICE, '-a', KC_ACCOUNT, '-w']),
-    store: (b64) => runTool('security', ['add-generic-password', '-U', '-s', KC_SERVICE, '-a', KC_ACCOUNT, '-w', b64]),
+    // Interactive mode (`security -i`) takes the command on stdin so the key never appears in
+    // argv / `ps`. Verified on macOS: create, -U update, find, and non-zero exit on error.
+    store: (b64) => (/^[A-Za-z0-9+/=]+$/.test(b64)
+      ? runTool('security', ['-i'], 'add-generic-password -U -s ' + KC_SERVICE + ' -a ' + KC_ACCOUNT + ' -w ' + b64 + '\n')
+      : Promise.resolve({ missing: false, failed: true, stdout: '' })),
   },
 ];
 
@@ -162,6 +166,23 @@ async function adoptExistingKey() {
 const KEY_LOCK_STALE_MS = 15000;
 const KEY_LOCK_WAIT_MS = 45000;
 
+// Break a stale key-creation lock only if the same inode is still there right before the
+// break, and park it via atomic renameSync rather than unlinking directly. Without this,
+// two apps seeing the same stale lock can unlink each other's freshly-created lock and both
+// run createKey(), producing divergent keys.
+function breakStaleKeyLock(lock) {
+  let first;
+  try { first = fs.statSync(lock); } catch (e) { return e.code === 'ENOENT'; }
+  if (Date.now() - first.mtimeMs <= KEY_LOCK_STALE_MS) return false;
+  let again;
+  try { again = fs.statSync(lock); } catch { return false; }
+  if (again.ino !== first.ino || again.ctimeMs !== first.ctimeMs) return false;
+  const parked = lock + '.stale-' + process.pid;
+  try { fs.renameSync(lock, parked); } catch { return false; }
+  try { fs.unlinkSync(parked); } catch { /* left behind only if this process died here */ }
+  return true;
+}
+
 // Resolves to a release function, or null if the lock could not be had in time. On timeout
 // the caller re-checks for a key instead of creating one unlocked: two creators writing
 // different keys is exactly the race this lock exists to prevent.
@@ -182,9 +203,7 @@ async function takeKeyLock() {
       break;
     } catch (e) {
       if (e.code !== 'EEXIST') break; // cannot lock here at all; the caller handles null
-      try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > KEY_LOCK_STALE_MS) fs.unlinkSync(lock);
-      } catch (e2) { /* released between the two calls — just retry */ }
+      if (breakStaleKeyLock(lock)) continue;
       await new Promise((r) => setTimeout(r, 150));
     }
   }
@@ -313,10 +332,10 @@ let enabled = false;
 // false means "not known yet", not "off", so an auth navigation must be buffered — see init().
 let initSettled = false;
 
-const emailHashHex = (email) => crypto.createHash('sha256').update(email.toLowerCase()).digest('hex');
-// Addresses are compared case-insensitively throughout. accounts.json records whatever a
-// page rendered, and two apps can disagree about the casing of the same Google account.
+// Addresses are compared case-insensitively and trimmed throughout. accounts.json records
+// whatever a page rendered (or a user edited), and two apps must agree on the same store file.
 const emailKey = (email) => String(email || '').trim().toLowerCase();
+const emailHashHex = (email) => crypto.createHash('sha256').update(emailKey(email)).digest('hex');
 const sameEmail = (a, b) => emailKey(a) !== '' && emailKey(a) === emailKey(b);
 const storeFile = (email) => path.join(ctx.storeDir, emailHashHex(email) + '.enc');
 // Logs are shared in bug reports, so an address is never written in the clear.
@@ -340,9 +359,11 @@ async function authCookies(ses) {
 
 // Ask an open slot window who it is actually signed in as. accounts.json holds what was
 // detected at some past load; the window's jar can be signed into a different account by now.
+// Deliberately no document.title fallback (matching accounts.js ACCOUNT_EMAIL_JS): a Gmail
+// subject line can contain an email address and falsely mismatch the real signed-in account.
 const LIVE_IDENTITY_JS = `(function(){
   var a=document.querySelector('[aria-label*="Google Account" i]');
-  var s=a?(a.getAttribute('aria-label')||''):(document.title||'');
+  var s=a?(a.getAttribute('aria-label')||''):'';
   var m=s.match(/[\\w.+-]+@[\\w.-]+\\.[A-Za-z]{2,}/);
   return m?m[0]:'';
 })()`;
@@ -696,11 +717,13 @@ function watchAuthNavigation(slot, wc) {
   // sent to a sign-in page. A navigation from one sign-in page to the next is the user signing
   // in (password, 2FA, "verify it's you"); swapping a session in there pulled them back to the
   // app mid-sign-in. Their own sign-in, once it reaches the app, is published and shared.
-  const check = (url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace && isSignInUrl(url) && !isSignInUrl(wc.getURL())) adoptForAuth(slot, wc, url);
+  const check = (details) => {
+    if (!details || !details.isMainFrame || details.isSameDocument) return;
+    const url = details.url;
+    if (url && isSignInUrl(url) && !isSignInUrl(wc.getURL())) adoptForAuth(slot, wc, url);
   };
-  wc.on('did-start-navigation', (e, url, isInPlace, isMainFrame) => check(url, isInPlace, isMainFrame));
-  wc.on('did-redirect-navigation', (e, url, isInPlace, isMainFrame) => check(url, isInPlace, isMainFrame));
+  wc.on('did-start-navigation', check);
+  wc.on('did-redirect-navigation', check);
   wc.on('did-navigate', (e, url) => recheckAfterResume(wc, url));
 }
 
@@ -710,41 +733,54 @@ function watchAuthNavigation(slot, wc) {
 // is on its own app or on a non-Google login. A window already showing app content is left
 // alone; we do not yank a session change out from under someone mid-task.
 let watchTimer = null;
+let storeChangeRunning = false;
+let storeChangePending = false;
 function onStoreChanged() {
+  if (storeChangeRunning) { storeChangePending = true; return; }
   if (watchTimer) return;                  // coalesce the burst of events a write produces
   watchTimer = setTimeout(async () => {
     watchTimer = null;
     if (!enabled) return;
+    storeChangeRunning = true;
     // setTimeout does not catch a rejected callback, so every await below lives under one
     // guard: a transient read failure must not become an unhandled rejection.
     try {
       for (const slot of activeSlots()) {
+        if (adopting.has(slot)) continue;
         const email = ctx.emailForSlot(slot);
         if (!email) continue;
         const wins = ctx.windowsForSlot(slot)
           .filter((w) => w && !w.isDestroyed() && w.webContents && !w.webContents.isDestroyed() &&
             isSignInUrl(w.webContents.getURL()));
         if (!wins.length) continue;                      // no window here is signing in
-        const ses = session.fromPartition('persist:account-' + slot);
-        const local = await authCookies(ses);
-        const data = await readStored(email);
-        if (!data) continue;
-        // Same identity guard as publish/adopt: the slot may have been relabelled while the
-        // session was being read.
-        if (!sameEmail(email, ctx.emailForSlot(slot))) continue;
-        if (!wantsStored(local, data.cookies)) continue; // ours is as recent
-        const hash = sessionHash(data.cookies);
-        if (attemptedHash.get(slot) === hash) continue;  // already tried this one here
-        if (sessionHash(local)) await clearAuthCookies(ses, local);
-        const injected = await injectInto(ses, data.cookies);
-        if (!injected) continue;
-        syncedHash.set(emailKey(email), hash);
-        attemptedHash.set(slot, hash);
-        for (const w of wins) resume(w.webContents);
-        log('propagated session for ' + emailTag(email) + ' to slot ' + slot);
+        adopting.add(slot);
+        try {
+          const ses = session.fromPartition('persist:account-' + slot);
+          const local = await authCookies(ses);
+          const data = await readStored(email);
+          if (!data) continue;
+          // Same identity guard as publish/adopt: the slot may have been relabelled while the
+          // session was being read.
+          if (!sameEmail(email, ctx.emailForSlot(slot))) continue;
+          if (!wantsStored(local, data.cookies)) continue; // ours is as recent
+          const hash = sessionHash(data.cookies);
+          if (attemptedHash.get(slot) === hash) continue;  // already tried this one here
+          if (sessionHash(local)) await clearAuthCookies(ses, local);
+          const injected = await injectInto(ses, data.cookies);
+          if (!injected) continue;
+          syncedHash.set(emailKey(email), hash);
+          attemptedHash.set(slot, hash);
+          for (const w of wins) resume(w.webContents);
+          log('propagated session for ' + emailTag(email) + ' to slot ' + slot);
+        } finally {
+          adopting.delete(slot);
+        }
       }
     } catch (e) {
       log('store-change handling failed: ' + (e && e.message));
+    } finally {
+      storeChangeRunning = false;
+      if (storeChangePending) { storeChangePending = false; onStoreChanged(); }
     }
   }, 800);
 }

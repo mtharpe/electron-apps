@@ -3,7 +3,7 @@
 // path-scoped app's boundary, so both are pinned here rather than left to inspection.
 const test = require('node:test');
 const assert = require('node:assert');
-const { hasSuffix, pathUnder, isGoogleSignInHop, googleSurfaceAllowed } = require('../lib/util');
+const { hasSuffix, pathUnder, isGoogleSignInHop, googleSurfaceAllowed, isAppUrl } = require('../lib/util');
 
 test('hasSuffix accepts the domain and its subdomains', () => {
   assert.equal(hasSuffix('google.com', ['google.com']), true);
@@ -64,4 +64,19 @@ test('googleSurfaceAllowed keeps Google\'s hosts first-party for a Google app', 
 test('googleSurfaceAllowed does not match a non-Google app that merely names one', () => {
   assert.equal(googleSurfaceAllowed('mail.google.com', 'google.com.evil.com'), false);
   assert.equal(googleSurfaceAllowed('mail.google.com', 'notgoogle.com'), false);
+});
+
+test('isAppUrl accepts same-origin app pages including multi-login and Messenger E2EE paths', () => {
+  assert.equal(isAppUrl('https://mail.google.com/mail/u/0/#inbox', 'https://mail.google.com/', false), true);
+  assert.equal(isAppUrl('https://tasks.google.com/u/1/tasks/', 'https://tasks.google.com/tasks/', false), true);
+  assert.equal(isAppUrl('https://www.facebook.com/messages/t/12345', 'https://www.facebook.com/messages/t/', true), true);
+  assert.equal(isAppUrl('https://www.facebook.com/messages/e2ee/t/12345', 'https://www.facebook.com/messages/t/', true), true);
+});
+
+test('isAppUrl rejects sign-in hosts, out-of-scope paths, and encoded path escapes', () => {
+  assert.equal(isAppUrl('https://accounts.google.com/signin', 'https://mail.google.com/', false), false);
+  assert.equal(isAppUrl('http://mail.google.com/', 'https://mail.google.com/', false), false);
+  assert.equal(isAppUrl('https://www.facebook.com/login', 'https://www.facebook.com/messages/t/', true), false);
+  assert.equal(isAppUrl('https://www.facebook.com/groups/feed', 'https://www.facebook.com/messages/t/', true), false);
+  assert.equal(isAppUrl('https://www.facebook.com/messages%2f..%2fgroups', 'https://www.facebook.com/messages/t/', true), false);
 });
