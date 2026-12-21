@@ -144,6 +144,7 @@
         title: String(title == null ? '' : title),
         body: String(options.body || ''),
         tag,
+        silent: !!options.silent,
         data,
       });
       return { id, tag };
@@ -227,15 +228,35 @@
     }
 
     // 7b) service-worker notifications — mirror, then call the ORIGINAL so the page's own
-    //     notification/sync logic still runs.
-    if (window.ServiceWorkerRegistration &&
-        ServiceWorkerRegistration.prototype &&
-        ServiceWorkerRegistration.prototype.showNotification) {
-      const origShow = ServiceWorkerRegistration.prototype.showNotification;
-      ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
-        try { fire(title, options); } catch (e) {}
-        try { return origShow.apply(this, arguments); } catch (e) { return Promise.resolve(); }
-      };
+    //     notification/sync logic still runs. Also hook close() on notifications returned by
+    //     getNotifications() so a page dismissing a tagged SW notification (e.g. Calendar
+    //     clearing a snoozed/dismissed reminder) tears down the mirrored banner and badge too.
+    if (window.ServiceWorkerRegistration && ServiceWorkerRegistration.prototype) {
+      if (ServiceWorkerRegistration.prototype.showNotification) {
+        const origShow = ServiceWorkerRegistration.prototype.showNotification;
+        ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
+          try { fire(title, options); } catch (e) {}
+          try { return origShow.apply(this, arguments); } catch (e) { return Promise.resolve(); }
+        };
+      }
+      if (ServiceWorkerRegistration.prototype.getNotifications) {
+        const origGet = ServiceWorkerRegistration.prototype.getNotifications;
+        ServiceWorkerRegistration.prototype.getNotifications = function () {
+          const p = origGet.apply(this, arguments);
+          if (!p || typeof p.then !== 'function') return p;
+          return p.then((list) => {
+            if (Array.isArray(list)) {
+              for (const n of list) {
+                try {
+                  const tag = n && typeof n.tag === 'string' ? n.tag : '';
+                  if (tag) hookClose(n, { id: '', tag });
+                } catch (e) {}
+              }
+            }
+            return list;
+          });
+        };
+      }
     }
   } catch (e) {}
 })();
