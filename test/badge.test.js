@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { createBadgeTracker } = require('../lib/badge');
+const zlib = require('zlib');
+const { createBadgeTracker, createBadgePng } = require('../lib/badge');
 
 function fakeWin(opts = {}) {
   const state = {
@@ -58,4 +59,36 @@ test('tracks multi-account windows independently and prunes destroyed windows', 
   acct2.state.destroyed = true;
   assert.equal(badge.note(acct1, 'id:4'), 0); // destroyed window pruned
   assert.deepEqual(applied, [1, 2, 0]);
+});
+
+test('createBadgePng returns null for 0 and valid 16x16 RGBA PNG for positive counts', () => {
+  assert.equal(createBadgePng(0), null);
+  assert.equal(createBadgePng(-3), null);
+
+  for (const n of [1, 5, 9, 12]) {
+    const png = createBadgePng(n);
+    assert.ok(Buffer.isBuffer(png));
+    assert.equal(png.readUInt32BE(0), 0x89504e47); // PNG signature
+    assert.equal(png.toString('ascii', 12, 16), 'IHDR');
+    assert.equal(png.readUInt32BE(16), 16); // width
+    assert.equal(png.readUInt32BE(20), 16); // height
+    assert.equal(png[24], 8); // bit depth
+    assert.equal(png[25], 6); // RGBA
+    // Inflate IDAT to confirm valid compressed scanlines with both red circle and white glyph pixels.
+    const idatLen = png.readUInt32BE(33);
+    assert.equal(png.toString('ascii', 37, 41), 'IDAT');
+    const raw = zlib.inflateSync(png.subarray(41, 41 + idatLen));
+    assert.equal(raw.length, 16 * (1 + 16 * 4));
+    let hasRed = false, hasWhite = false;
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const off = y * (1 + 16 * 4) + 1 + x * 4;
+        if (raw[off] === 0xe5 && raw[off + 1] === 0x39 && raw[off + 2] === 0x35 && raw[off + 3] === 255) hasRed = true;
+        if (raw[off] === 0xff && raw[off + 1] === 0xff && raw[off + 2] === 0xff && raw[off + 3] === 255) hasWhite = true;
+      }
+    }
+    assert.ok(hasRed && hasWhite, 'expected red badge circle and white glyph for count ' + n);
+  }
+  // Counts > 9 share the cached '9+' PNG.
+  assert.strictEqual(createBadgePng(10), createBadgePng(99));
 });

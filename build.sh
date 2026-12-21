@@ -190,7 +190,7 @@ for entry in "${SELECTED[@]}"; do
     *$'\r'*) echo "    services.conf contains CR characters (CRLF endings); convert it to LF" >&2; exit 1 ;;
   esac
   # shellcheck disable=SC2034  # freedesktop categories are Linux-only; parsed but unused on macOS
-  IFS='|' read -r name icon url bid categories related drm paths handlers single <<< "$entry"
+  IFS='|' read -r name icon url bid categories related drm paths handlers single live <<< "$entry"
   case "$name" in -*) echo "    service name may not start with '-': $name" >&2; exit 1 ;; esac
   echo "==> Building $name"
   # slug travels into the app so main.js can find styles/<slug>.css without re-deriving it.
@@ -198,22 +198,51 @@ for entry in "${SELECTED[@]}"; do
   # paths is a comma/space-separated URL-path allowlist for services tenanted inside a
   # larger site (see services.conf); empty for the common case where the app owns its
   # whole domain. handlers maps link schemes this app takes over (mailto: for Gmail).
+  # live keeps background timers awake for notification-driven apps.
   slug="$(slugify "$name")"
-  python3 -c "import json,sys; json.dump({'name':sys.argv[1],'url':sys.argv[2],'slug':sys.argv[3],'related':sys.argv[4],'drm':sys.argv[5]=='1','paths':sys.argv[6],'handlers':sys.argv[7],'single':sys.argv[8]=='1'}, open('app-config.json','w'))" "$name" "$url" "$slug" "${related:-}" "${drm:-}" "${paths:-}" "${handlers:-}" "${single:-}"
+  python3 -c "import json,sys; json.dump({'name':sys.argv[1],'url':sys.argv[2],'slug':sys.argv[3],'bundleId':sys.argv[4],'related':sys.argv[5],'drm':sys.argv[6]=='1','paths':sys.argv[7],'handlers':sys.argv[8],'single':sys.argv[9]=='1','live':sys.argv[10]=='1'}, open('app-config.json','w'))" "$name" "$url" "$slug" "$bid" "${related:-}" "${drm:-}" "${paths:-}" "${handlers:-}" "${single:-}" "${live:-}"
   npx electron-packager . "$name" --platform=darwin --arch="$ARCH" \
     --icon="$DIR/icons/$icon.icns" --app-bundle-id="$bid" --app-version=1.0.0 \
     --electron-zip-dir="$ELECTRON_ZIP_DIR" \
     "${IGNORE_FLAGS[@]}" \
     --out="$DIR/build" --overwrite >/dev/null
-  mkdir -p "$HOME/Applications"
+  INSTALL_DIR="${INSTALL_DIR:-$HOME/Applications}"
+  mkdir -p "$INSTALL_DIR"
   # Install by swap, mirroring build-linux.sh: stage and sign the new bundle first, then
   # replace the old one. Deleting the working app before the copy means a failed copy or
   # codesign leaves the user with an app that will not launch and no previous version.
-  dest="$HOME/Applications/$name.app"
-  staged_app="$HOME/Applications/.$name.app.new"
-  old_app="$HOME/Applications/.$name.app.old"
+  dest="$INSTALL_DIR/$name.app"
+  staged_app="$INSTALL_DIR/.$name.app.new"
+  old_app="$INSTALL_DIR/.$name.app.old"
   rm -rf "$staged_app"
   cp -R "$DIR/build/$name-darwin-$ARCH/$name.app" "$staged_app"
+  # Register declared URL scheme handlers (e.g. mailto: for Gmail) in Info.plist before
+  # codesigning so macOS lists the app as a candidate handler and delivers links via open-url.
+  if [ -n "${handlers:-}" ]; then
+    python3 - "$staged_app/Contents/Info.plist" "$bid" "$handlers" <<'PY'
+import plistlib, re, sys
+plist_path, bid, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+schemes = []
+for part in raw.split(','):
+    m = re.match(r'^\s*([A-Za-z][A-Za-z0-9+.-]*)\s*=', part)
+    if m:
+        s = m.group(1).lower()
+        if s not in schemes:
+            schemes.append(s)
+if schemes:
+    with open(plist_path, 'rb') as f:
+        pl = plistlib.load(f)
+    types = list(pl.get('CFBundleURLTypes') or [])
+    types.append({
+        'CFBundleTypeRole': 'Editor',
+        'CFBundleURLName': bid,
+        'CFBundleURLSchemes': schemes,
+    })
+    pl['CFBundleURLTypes'] = types
+    with open(plist_path, 'wb') as f:
+        plistlib.dump(pl, f)
+PY
+  fi
   # By absolute path: a Homebrew or pip `xattr` earlier on PATH has no -r, fails the whole
   # step, and prints its usage to stdout, which the 2>/dev/null does not hide.
   /usr/bin/xattr -dr com.apple.quarantine "$staged_app" 2>/dev/null || true
@@ -228,8 +257,8 @@ for entry in "${SELECTED[@]}"; do
   if [ -e "$dest" ]; then mv "$dest" "$old_app"; fi
   mv "$staged_app" "$dest"
   rm -rf "$old_app"
-  echo "    installed + signed: ~/Applications/$name.app"
+  echo "    installed + signed: $dest"
 done
 cleanup_build
 trap - EXIT INT TERM HUP PIPE
-echo "==> Done. Launch from ~/Applications (or Spotlight)."
+echo "==> Done. Launch from ${INSTALL_DIR:-~/Applications} (or Spotlight)."

@@ -15,7 +15,10 @@ const fs = require('fs');
 
 const sessionSync = require('./session-sync');
 const windowPlace = require('./lib/window-place');
-const { cfg, APP_NAME, APP_URL, APP_HOST, APP_ICON, IS_MAC, ACCOUNTS_DIR } = require('./lib/config');
+const {
+  cfg, APP_NAME, APP_URL, APP_HOST, APP_ICON, APP_SLUG, APP_BUNDLE_ID,
+  IS_MAC, IS_WIN, IS_LINUX, IS_GOOGLE_APP, ACCOUNTS_DIR,
+} = require('./lib/config');
 const { logRecovery, isAppUrl, parseHostList } = require('./lib/util');
 const { createIdleReloader } = require('./lib/idle-reload');
 const { windows, focusWindow, getAccountsWindow, setAccountsWindow } = require('./lib/window-registry');
@@ -138,8 +141,8 @@ function openAccountWindow(n) {
   // any allowed child window (account switcher, SSO popup) in the same cookie jar.
   sess.__partition = partition;
   // Publish this slot's session when the user signs in here, so the other apps for the same
-  // account can adopt it. Idempotent, so calling it every open is fine.
-  sessionSync.attachSlot(n);
+  // account can adopt it. Only Google apps publish; non-Google apps only ever adopt on demand.
+  if (IS_GOOGLE_APP) sessionSync.attachSlot(n);
 
   // Reopen on the monitor and spot the user left it (see lib/window-place.js); maximized by
   // default, as before, when there is no saved place or its monitor is not connected.
@@ -191,12 +194,11 @@ function openAccountWindow(n) {
   idleReloader.noteWindow(win);
   win.on('focus', () => idleReloader.noteFocus(win));
   noteWindowOpened(n);
-  // Publish this slot's session once its page is up. The cookie-'changed' listener in
-  // session-sync only fires on an interactive login or a rotation — cookies restored from
-  // disk on a normal launch arrive with no event — so a signed-in app that just starts up
-  // would otherwise never share its session. did-finish-load covers that; publish is
-  // hash-guarded, so the repeat loads a Google page does are no-ops.
-  win.webContents.on('did-finish-load', () => sessionSync.publish(n));
+  // Publish this slot's session once its page is up (Google apps only). The cookie-'changed'
+  // listener in session-sync only fires on an interactive login or a rotation — cookies
+  // restored from disk on a normal launch arrive with no event — so did-finish-load covers
+  // startup; publish is hash-guarded so repeat loads are no-ops.
+  if (IS_GOOGLE_APP) win.webContents.on('did-finish-load', () => sessionSync.publish(n));
   // Chromium zoom is per-origin, so applying the saved factor before the app page loads would
   // set it for about:blank / the sign-in host. Apply once the app's own URL is current (a
   // sign-in redirect reaches it later), and only once.
@@ -462,12 +464,15 @@ ipcMain.on('accounts:close', (event) => {
 });
 
 app.setName(APP_NAME);
+// Windows requires an explicit AppUserModelId matching the Start Menu shortcut so Toast
+// notifications are delivered and taskbar windows group properly.
+if (IS_WIN) app.setAppUserModelId(APP_BUNDLE_ID || ('com.electron-apps.' + (APP_SLUG || 'app')));
 
 // One process per app. macOS gives this for free (re-launching a .app just activates the
-// running copy), but on Linux every click in the app grid / every `gmail` from a shell
-// would otherwise start a SECOND process pointed at the same per-account partition dirs —
-// which Chromium's profile lock rejects, so the new copy comes up with broken storage.
-// Instead, hand the request to the running instance and let it surface a window.
+// running copy), but on Linux/Windows every click in the launcher would otherwise start a
+// SECOND process pointed at the same per-account partition dirs — which Chromium's profile
+// lock rejects, so the new copy comes up with broken storage. Instead, hand the request to
+// the running instance and let it surface a window.
 //
 // The lock is taken before any of the startup side effects below: a process that is about
 // to quit has no business reading files, watching directories, or starting the session-sync
@@ -482,10 +487,10 @@ if (!gotSingleInstanceLock) {
   loadAccounts();
   watchAccountsFile();
   // Single sign-on across the apps: sign into an account once, and the other apps for it adopt
-  // the session. Shares only Google auth cookies, encrypted at rest with a key in the OS
-  // keyring, keyed by the signed-in email — see session-sync.js. Disables itself if the
-  // keyring is unavailable, so this call is safe on any platform.
-  sessionSync.init({
+  // the session. Google apps initialize eagerly so they publish and adopt at startup; non-Google
+  // apps (Messenger, Apple Music, Tidal) initialize lazily only if a window actually navigates
+  // to Google sign-in, avoiding keyring subprocesses and watchers on apps that never use Google.
+  const syncCtx = {
     storeDir: path.join(ACCOUNTS_DIR, 'sessions'),
     emailForSlot: (n) => accountConfig(n).email,
     windowsForSlot: (n) => { const w = windows.get(n); return w ? [w] : []; },
@@ -493,14 +498,20 @@ if (!gotSingleInstanceLock) {
     // A window on this app's own page is signed in -- if this app is a Google one. Its pages
     // are what a dead Google session never reaches, so they are the proof a session works.
     isAppPage: (url) => {
+      if (!IS_GOOGLE_APP) return false;
       try {
         const h = new URL(url).hostname.toLowerCase();
-        return /(^|\.)google\.com$/.test(APP_HOST) && (h === APP_HOST || h.endsWith('.' + APP_HOST));
+        return h === APP_HOST || h.endsWith('.' + APP_HOST);
       } catch (e) { return false; }
     },
     loadHome: (wc) => wc.loadURL(APP_URL, { userAgent: CHROME_UA }).catch(() => {}),
     log: logRecovery,
-  }).catch((e) => logRecovery('session-sync init failed: ' + (e && e.message)));
+  };
+  if (IS_GOOGLE_APP) {
+    sessionSync.init(syncCtx).catch((e) => logRecovery('session-sync init failed: ' + (e && e.message)));
+  } else {
+    sessionSync.initLazy(syncCtx);
+  }
   loadThemePreference();
   loadRestoreState();
   applyColorScheme();
@@ -515,15 +526,18 @@ if (!gotSingleInstanceLock) {
   // default was measured broken on 11-02 (Intel Arc, castlabs Electron 42): the GPU process
   // segfaulted at startup (exit_code=11) and no window ever drew (XGetWindowAttributes
   // failed), so every app failed to open.
-  if (process.platform === 'linux' && process.env.ELECTRON_APPS_X11 === '1') {
+  if (IS_LINUX && process.env.ELECTRON_APPS_X11 === '1') {
     app.commandLine.appendSwitch('ozone-platform', 'x11');
   }
-  // Keep EVERY window live — not just the focused one — so background account windows
-  // keep refreshing (Calendar data) and keep firing reminders/notifications. Without these,
-  // Chromium throttles/suspends background renderers and only the foreground profile updates.
-  app.commandLine.appendSwitch('disable-background-timer-throttling');
-  app.commandLine.appendSwitch('disable-renderer-backgrounding');
-  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+  // Keep background timers/connections live ONLY for apps that need background notifications
+  // or live sync (cfg.live: Gmail, Calendar, Messages, Messenger). Tasks, Keep, Tidal, and
+  // Apple Music let Chromium throttle them when hidden/paused (Chromium keeps audible media
+  // unthrottled automatically). Deliberately omits disable-backgrounding-occluded-windows so
+  // covered windows do not keep compositing pixels in the GPU.
+  if (cfg.live) {
+    app.commandLine.appendSwitch('disable-background-timer-throttling');
+    app.commandLine.appendSwitch('disable-renderer-backgrounding');
+  }
 
   // Close the two would-be cycles described at the top of this file.
   menu.init({ openAccountWindow, nextFreeSlot, openAccountsWindow });
@@ -536,6 +550,21 @@ if (!gotSingleInstanceLock) {
   // rather than creating a window early.
   let resolveStartup;
   const startupComplete = new Promise((resolve) => { resolveStartup = resolve; });
+
+  // macOS delivers handled schemes (mailto: in Gmail) and custom URLs via 'open-url' rather
+  // than process.argv; wait for startupComplete so Widevine and Account 1 are ready first.
+  if (IS_MAC) {
+    app.on('open-url', (event, url) => {
+      event.preventDefault();
+      startupComplete.then(() => {
+        const target = handlers.handledUrl(url);
+        if (target) { openHandledWindow(1, target); return; }
+        try {
+          if (isFirstPartyUrl(new URL(url))) openHandedLink(url);
+        } catch (e) { /* ignore malformed URL */ }
+      }).catch((e) => logRecovery('open-url handling failed: ' + (e && e.message)));
+    });
+  }
 
   app.on('second-instance', (event, argv) => {
     startupComplete.then(() => {

@@ -94,6 +94,57 @@ const LIBSECRET_PY = [
   '    sys.exit(1)',
 ].join('\n');
 
+// Windows DPAPI lookup/store via PowerShell. Protects the shared 32-byte key with
+// DataProtectionScope::CurrentUser (tied to the Windows user login, shared across all
+// electron-apps processes, and never written in the clear). Plaintext goes over stdin.
+const DPAPI_PS_STORE = [
+  'Add-Type -AssemblyName System.Security',
+  '$p = $env:EA_DPAPI_PATH',
+  '$b64 = [Console]::In.ReadToEnd().Trim()',
+  'if (-not $b64) { exit 1 }',
+  '$bytes = [System.Text.Encoding]::UTF8.GetBytes($b64)',
+  '$enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
+  '$dir = Split-Path -Parent $p',
+  'if ($dir) { [System.IO.Directory]::CreateDirectory($dir) | Out-Null }',
+  '[System.IO.File]::WriteAllBytes($p, $enc)',
+].join('; ');
+
+const DPAPI_PS_LOOKUP = [
+  'Add-Type -AssemblyName System.Security',
+  '$p = $env:EA_DPAPI_PATH',
+  'if (-not (Test-Path -LiteralPath $p)) { exit 1 }',
+  '$enc = [System.IO.File]::ReadAllBytes($p)',
+  '$bytes = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
+  '[Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($bytes))',
+].join('; ');
+
+function runDpapi(script, input) {
+  if (process.platform !== 'win32' || !ctx) {
+    return Promise.resolve({ missing: true, failed: true, stdout: '' });
+  }
+  const keyPath = path.join(ctx.storeDir, '.key.dpapi');
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+        encoding: 'utf8',
+        timeout: KEYRING_TIMEOUT_MS,
+        windowsHide: true,
+        env: Object.assign({}, process.env, { EA_DPAPI_PATH: keyPath }),
+      }, (err, stdout) => {
+        resolve({ missing: !!(err && err.code === 'ENOENT'), failed: !!err, stdout: stdout || '' });
+      });
+    } catch (e) {
+      resolve({ missing: true, failed: true, stdout: '' });
+      return;
+    }
+    if (input != null) {
+      child.stdin.on('error', () => {});
+      try { child.stdin.end(input); } catch (e) { /* reported through callback */ }
+    }
+  });
+}
+
 // The keyring backends we know how to talk to, in preference order. Each is just a lookup
 // and a store over a CLI that ships with its platform; we never assume one is present or
 // working — init() proves it with a real round-trip before enabling anything.
@@ -126,6 +177,11 @@ const KEYRING_BACKENDS = [
     store: (b64) => (/^[A-Za-z0-9+/=]+$/.test(b64)
       ? runTool('security', ['-i'], 'add-generic-password -U -s ' + KC_SERVICE + ' -a ' + KC_ACCOUNT + ' -w ' + b64 + '\n')
       : Promise.resolve({ missing: false, failed: true, stdout: '' })),
+  },
+  {
+    name: 'windows-dpapi', // Windows
+    lookup: () => runDpapi(DPAPI_PS_LOOKUP),
+    store: (b64) => runDpapi(DPAPI_PS_STORE, b64),
   },
 ];
 
@@ -664,7 +720,12 @@ function drainPendingAuth() {
 async function adoptForAuth(slot, wc, target, deferred) {
   if (!ctx || !wc || wc.isDestroyed() || adopting.has(slot)) return;
   if (!enabled) {
-    if (!initSettled) notePendingAuth(slot, wc, target); // replayed from init() once the probe ends
+    if (!initSettled) {
+      notePendingAuth(slot, wc, target); // replayed from init() once the probe ends
+      // Non-Google apps call initLazy() so they pay zero keyring/watcher cost at startup;
+      // start the real probe only when a window actually reaches Google sign-in.
+      if (!initPromise) init(ctx, { publish: false }).catch(() => {});
+    }
     return;
   }
   adopting.add(slot);
@@ -882,28 +943,42 @@ function pruneOrphanedSessions() {
   if (pruned) log('pruned ' + pruned + ' orphaned session store(s)');
 }
 
+// Register context without probing the OS keyring or watching sessions/ at startup.
+// Used by non-Google apps (Messenger, Apple Music, Tidal): apps that never touch Google
+// auth pay zero startup subprocess / fs.watch / cookie-sweep cost, while an app that later
+// navigates to accounts.google.com ("Continue with Google") triggers init() on demand.
+let initPromise = null;
+function initLazy(context) {
+  ctx = context;
+}
+
 // Called from main once, after app.setName (so appData/userData paths are settled). The
 // keyring probe decides whether the feature runs at all.
-async function init(context) {
+function init(context, opts) {
+  if (initPromise) return initPromise;
+  const shouldPublish = !opts || opts.publish !== false;
   ctx = context;
-  sweepStaleTemps();
-  const key = await getKey();
-  enabled = !!key;
-  initSettled = true;
-  if (!enabled) {
-    // No working keyring on this machine — the honest outcome of "we can't know the
-    // capabilities": the feature turns itself off rather than storing a session in the clear.
-    pendingAuth.length = 0; // nothing will ever replay these
-    log('no working keyring backend (tried ' + KEYRING_BACKENDS.map((b) => b.name).join(', ') +
-      ') — single sign-on across apps is off; each app signs in on its own');
-    return;
-  }
-  pruneOrphanedSessions();
-  startWatching();
-  log('ready (keyring: ' + keyBackendName + ')');
-  // Sign-ins that reached Google while the keyring probe was still running.
-  drainPendingAuth();
-  app.whenReady().then(publishKnownSlots).catch(() => {});
+  initPromise = (async () => {
+    sweepStaleTemps();
+    const key = await getKey();
+    enabled = !!key;
+    initSettled = true;
+    if (!enabled) {
+      // No working keyring on this machine — the honest outcome of "we can't know the
+      // capabilities": the feature turns itself off rather than storing a session in the clear.
+      pendingAuth.length = 0; // nothing will ever replay these
+      log('no working keyring backend (tried ' + KEYRING_BACKENDS.map((b) => b.name).join(', ') +
+        ') — single sign-on across apps is off; each app signs in on its own');
+      return;
+    }
+    pruneOrphanedSessions();
+    startWatching();
+    log('ready (keyring: ' + keyBackendName + ')');
+    // Sign-ins that reached Google while the keyring probe was still running.
+    drainPendingAuth();
+    if (shouldPublish) app.whenReady().then(publishKnownSlots).catch(() => {});
+  })();
+  return initPromise;
 }
 
 // Publish every account this app holds a session for, at startup, whether or not its window
@@ -922,4 +997,4 @@ async function publishKnownSlots() {
   }
 }
 
-module.exports = { init, attachSlot, watchAuthNavigation, publish };
+module.exports = { init, initLazy, attachSlot, watchAuthNavigation, publish };

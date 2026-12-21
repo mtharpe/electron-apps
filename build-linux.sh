@@ -549,8 +549,8 @@ for entry in "${SELECTED[@]}"; do
   case "$entry" in
     *$'\r'*) echo "    services.conf contains CR characters (CRLF endings); convert it to LF" >&2; exit 1 ;;
   esac
-  # shellcheck disable=SC2034  # bundle-id is macOS-only; parsed but unused on Linux
-  IFS='|' read -r name icon url bid categories related drm paths handlers single <<< "$entry"
+  # shellcheck disable=SC2034  # bundle-id is used on macOS/Windows; carried in app-config.json
+  IFS='|' read -r name icon url bid categories related drm paths handlers single live <<< "$entry"
   slug="$(slugify "$name")"
   # An all-punctuation display name slugifies to nothing; installing under "$PREFIX/lib/"
   # would then collide with the app tree itself. Refuse before any path is built. A name
@@ -587,7 +587,8 @@ for entry in "${SELECTED[@]}"; do
   # paths is a comma/space-separated URL-path allowlist for services tenanted inside a
   # larger site (see services.conf); empty for the common case where the app owns its
   # whole domain. handlers maps link schemes this app takes over (mailto: for Gmail).
-  python3 -c "import json,sys; json.dump({'name':sys.argv[1],'url':sys.argv[2],'slug':sys.argv[3],'related':sys.argv[4],'drm':sys.argv[5]=='1','paths':sys.argv[6],'handlers':sys.argv[7],'single':sys.argv[8]=='1'}, open('app-config.json','w'))" "$name" "$url" "$slug" "${related:-}" "${drm:-}" "${paths:-}" "${handlers:-}" "${single:-}"
+  # live keeps background timers awake for notification-driven apps.
+  python3 -c "import json,sys; json.dump({'name':sys.argv[1],'url':sys.argv[2],'slug':sys.argv[3],'bundleId':sys.argv[4],'related':sys.argv[5],'drm':sys.argv[6]=='1','paths':sys.argv[7],'handlers':sys.argv[8],'single':sys.argv[9]=='1','live':sys.argv[10]=='1'}, open('app-config.json','w'))" "$name" "$url" "$slug" "$bid" "${related:-}" "${drm:-}" "${paths:-}" "${handlers:-}" "${single:-}" "${live:-}"
   # Becomes this app's WM_CLASS (see above); StartupWMClass in the .desktop file matches it.
   set_product_name "$slug"
 

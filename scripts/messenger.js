@@ -27,11 +27,15 @@
   // announced once, as its latest message, when it ends. A back-and-forth posted one banner
   // per message before this (five in one minute, in the log).
   const QUIET_MS = 60000;
-  // The list is checked every 2s while it is in use. A hidden window with nothing waiting does
-  // not need that; 12s still finds an arrival well inside QUIET_MS, and the slow poll is what
-  // keeps a background app from forcing layout every 2s.
+  // Polling cadence: fast when focused or when a message is settling, slower when unfocused
+  // behind another app (document.hidden stays false on macOS/Linux when occluded), and slowest
+  // when hidden/minimized. Combined with the scoped MutationObserver dirty flag below, an idle
+  // list does zero DOM scanning between 30s safety heartbeats.
   const VISIBLE_MS = 2000;
+  const UNFOCUSED_MS = 6000;
   const HIDDEN_MS = 12000;
+  const RESCAN_MS = 30000;
+  const SEEN_MAX = 200;
 
   const seen = new Map(); // conversation href -> last preview observed while unread
   const chats = new Map(); // href -> { pending, unannounced, since, lastAt, latest, banner }
@@ -144,19 +148,54 @@
   // Cheap DOM-only signature (no layout): full text catches equal-length preview changes,
   // img[alt] catches emoji-only messages, and descendant span classes catch bold/read-unread
   // toggles that happen on inner nodes without changing the outer link's className.
+  // Uses getElementsByTagName (no selector parsing / array copy).
   const signature = (row) => {
-    const imgs = row.querySelectorAll('img[alt]');
+    const imgs = row.getElementsByTagName('img');
     let alts = '';
-    for (let i = 0; i < imgs.length; i++) alts += imgs[i].alt;
-    const spans = row.querySelectorAll('span');
+    for (let i = 0; i < imgs.length; i++) if (imgs[i].alt) alts += imgs[i].alt;
+    const spans = row.getElementsByTagName('span');
     let cls = '';
     for (let i = 0; i < spans.length; i++) cls += spans[i].className + ';';
     return row.textContent + '|' + alts + '|' + (row.className || '') + '|' + (row.getAttribute('aria-label') || '') + '|' + cls;
   };
 
+  // Scope a lightweight MutationObserver strictly to the thread-list container (never
+  // document.body): its callback only flips `dirty = true` (zero DOM reads inside the
+  // observer), so an idle Messenger window skips DOM scanning altogether.
+  let dirty = true;
+  let lastScanAt = 0;
+  let observedContainer = null;
+  const listObserver = typeof MutationObserver === 'function'
+    ? new MutationObserver(() => { dirty = true; })
+    : null;
+
+  const ensureObserver = (firstRow) => {
+    if (!listObserver || !firstRow) return;
+    const container = firstRow.closest('[role="navigation"], [role="grid"]') || firstRow.parentElement;
+    if (!container || container === observedContainer) return;
+    listObserver.disconnect();
+    observedContainer = container;
+    try {
+      listObserver.observe(container, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['class', 'aria-label', 'alt', 'href'],
+      });
+    } catch (e) { observedContainer = null; }
+  };
+
+  window.addEventListener('blur', () => { dirty = true; });
+  window.addEventListener('focus', () => { dirty = true; });
+  document.addEventListener('visibilitychange', () => { dirty = true; });
+
   const scan = () => {
     const now = Date.now();
+    lastScanAt = now;
+    dirty = false;
     const rows = Array.from(document.querySelectorAll(ROW));
+    if (rows.length) ensureObserver(rows[0]);
     const present = new Set();
     rows.forEach((row, index) => {
       const href = row.getAttribute('href');
@@ -190,9 +229,15 @@
       }
     });
     // The list virtualises rows that scroll out; their parsed state would only grow. `seen` is
-    // kept for them, because it is what tells a returning row apart from a new arrival.
+    // kept for them (bounded at SEEN_MAX) so returning rows aren't mistaken for new arrivals.
     for (const href of sigs.keys()) if (!present.has(href)) sigs.delete(href);
     for (const href of parsed.keys()) if (!present.has(href)) parsed.delete(href);
+    if (seen.size > SEEN_MAX) {
+      for (const href of seen.keys()) {
+        if (seen.size <= SEEN_MAX) break;
+        if (!present.has(href) && !chats.has(href)) seen.delete(href);
+      }
+    }
 
     chats.forEach((c, href) => {
       if (chatOpen(href)) {
@@ -226,17 +271,24 @@
 
   const anyPending = () => {
     let pending = false;
-    chats.forEach((c) => { if (c.pending) pending = true; });
+    chats.forEach((c) => { if (c.pending || c.unannounced) pending = true; });
     return pending;
   };
 
-  // A timer, not a MutationObserver on Facebook's whole tree: the list is ~20 links, and the
-  // page mutates constantly. Background timers keep running (main.js disables throttling).
-  // When the window is hidden and nothing is waiting, poll slowly; a pending chat always gets
-  // the fast cadence, so its settle and quiet windows are honoured on time.
   const tick = () => {
-    scan();
-    setTimeout(tick, document.hidden && !anyPending() ? HIDDEN_MS : VISIBLE_MS);
+    const now = Date.now();
+    const containerAlive = observedContainer && observedContainer.isConnected;
+    if (dirty || anyPending() || !containerAlive || now - lastScanAt >= RESCAN_MS) {
+      scan();
+    }
+    const nextDelay = anyPending() || dirty
+      ? VISIBLE_MS
+      : document.hidden
+        ? HIDDEN_MS
+        : document.hasFocus()
+          ? VISIBLE_MS
+          : UNFOCUSED_MS;
+    setTimeout(tick, nextDelay);
   };
   setTimeout(tick, VISIBLE_MS);
 })();
