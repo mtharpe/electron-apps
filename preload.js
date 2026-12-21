@@ -128,7 +128,9 @@
     let seq = 0;
     const fire = (title, options) => {
       options = options || {};
-      if (!ipc) return;
+      const id = 'n' + (++seq);
+      const tag = String(options.tag || '');
+      if (!ipc) return { id, tag };
       // Forward the Notification `data` field alongside title/body. Web Notifications spec
       // requires data to be structured-cloneable, and Electron's IPC uses structured clone —
       // so a well-behaved page's data reaches the main process untouched. Probe with
@@ -138,11 +140,32 @@
       let data;
       try { structuredClone(options.data); data = options.data; } catch (e) { data = undefined; }
       ipc.send('mirror-notification', {
-        id: 'n' + (++seq),
+        id,
         title: String(title == null ? '' : title),
         body: String(options.body || ''),
-        tag: String(options.tag || ''),
+        tag,
         data,
+      });
+      return { id, tag };
+    };
+
+    // Forward programmatic notif.close() (e.g. Messenger dismissing a banner when a chat is
+    // read on another device) so the main process closes any mirrored native banner and drops
+    // its app-icon badge. Only hooks explicit close(), never OS auto-dismiss, so a banner
+    // sliding into Notification Center does not clear an unread badge.
+    const hookClose = (notif, meta) => {
+      if (!ipc || !meta || typeof notif.close !== 'function') return;
+      let closed = false;
+      const origClose = notif.close;
+      Object.defineProperty(notif, 'close', {
+        configurable: true,
+        value: function () {
+          if (!closed) {
+            closed = true;
+            try { ipc.send('notification-closed', meta); } catch (e) {}
+          }
+          return origClose.apply(this, arguments);
+        },
       });
     };
 
@@ -171,12 +194,16 @@
     if (window.Notification) {
       window.Notification = new Proxy(window.Notification, {
         construct(target, argList, newTarget) {
-          if (IS_MAC) { try { fire(argList[0], argList[1]); } catch (e) {} }
+          let meta = null;
+          if (IS_MAC) { try { meta = fire(argList[0], argList[1]); } catch (e) {} }
           // `newTarget` preserves a subclass's prototype, so `x instanceof SubNotification`
           // still holds. Without it every construction was forced onto Notification itself.
           const notif = Reflect.construct(target, argList, newTarget || target);
-          if (!IS_MAC && ipc) {
+          if (IS_MAC && ipc && meta) {
+            try { hookClose(notif, meta); } catch (e) {}
+          } else if (!IS_MAC && ipc) {
             try {
+              meta = { id: 'n' + (++seq), tag: String((argList[1] && argList[1].tag) || '') };
               shown.add(notif);
               while (shown.size > SHOWN_MAX) {
                 const oldest = shown.values().next().value;
@@ -190,7 +217,8 @@
                 release();
                 try { ipc.send('notification-focus', 'page'); } catch (e) {}
               });
-              ipc.send('notification-posted');
+              hookClose(notif, meta);
+              ipc.send('notification-posted', meta);
             } catch (e) {}
           }
           return notif;
