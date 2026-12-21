@@ -16,6 +16,7 @@ function fakeWin(opts = {}) {
   };
   const win = {
     reloads: 0,
+    state,
     isDestroyed: () => state.destroyed,
     isFocused: () => state.focused,
     isMinimized: () => state.minimized,
@@ -99,4 +100,42 @@ test('does not reload a destroyed window', () => {
   const { r, advance } = setup(win);
   advance(MIN + 1);
   assert.strictEqual(r.maybeReload(), 0);
+});
+
+test('does not immediately reload a window that was visible-unfocused and then minimized', () => {
+  const win = fakeWin({ focused: false, minimized: false, visible: true });
+  const { r, advance } = setup(win);
+  // Visible side-by-side for well past the idle threshold.
+  advance(3 * MIN);
+  assert.strictEqual(r.maybeReload(), 0);
+  // Now minimized: the hidden clock starts here, not 3 minutes ago.
+  win.state.minimized = true;
+  win.state.visible = false;
+  advance(MIN - 1);
+  assert.strictEqual(r.maybeReload(), 0);
+  assert.strictEqual(win.reloads, 0);
+  // Once actually hidden for idleMs, it reloads.
+  advance(2);
+  assert.strictEqual(r.maybeReload(), 1);
+  assert.strictEqual(win.reloads, 1);
+});
+
+test('path-scoped idle reload covers E2EE threads and skips login pages', () => {
+  let t = 1000000;
+  const e2ee = fakeWin({ minimized: true, visible: false, url: 'https://www.facebook.com/messages/e2ee/t/999' });
+  const login = fakeWin({ minimized: true, visible: false, url: 'https://www.facebook.com/login' });
+  const windows = new Map([[1, e2ee], [2, login]]);
+  const r = createIdleReloader({
+    windows,
+    appUrl: 'https://www.facebook.com/messages/t/',
+    pathScoped: true,
+    idleMs: MIN,
+    now: () => t,
+  });
+  r.noteWindow(e2ee);
+  r.noteWindow(login);
+  t += MIN + 1;
+  assert.strictEqual(r.maybeReload(), 1);
+  assert.strictEqual(e2ee.reloads, 1);
+  assert.strictEqual(login.reloads, 0);
 });
