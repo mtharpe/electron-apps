@@ -259,5 +259,42 @@
         };
       }
     }
+
+    // 7c) W3C Badging API (navigator.setAppBadge / navigator.clearAppBadge) — Chromium
+    //     exposes these in secure contexts, but Electron does not wire Chromium's
+    //     BadgeService to app.setBadgeCount() / app.dock.setBadge(). Forwarding them here
+    //     gives both standard web apps and page scripts (scripts/messenger.js) a direct,
+    //     authoritative badge channel with no custom globals exposed to the page.
+    if (ipc && typeof Navigator !== 'undefined' && Navigator.prototype) {
+      const wrapBadge = (name, onCall) => {
+        const orig = Navigator.prototype[name];
+        if (typeof orig === 'function') {
+          Navigator.prototype[name] = new Proxy(orig, {
+            apply(target, thisArg, argList) {
+              try { onCall(argList); } catch (e) {}
+              try { return Reflect.apply(target, thisArg, argList); } catch (e) { return Promise.resolve(); }
+            },
+          });
+        } else {
+          Object.defineProperty(Navigator.prototype, name, {
+            configurable: true,
+            writable: true,
+            value: function () {
+              try { onCall(arguments); } catch (e) {}
+              return Promise.resolve();
+            },
+          });
+        }
+      };
+      wrapBadge('setAppBadge', (args) => {
+        const raw = args && args.length > 0 ? args[0] : 1;
+        const n = raw === undefined ? 1 : Number(raw);
+        if (!Number.isFinite(n) || n < 0) return;
+        ipc.send('app-badge-set', Math.floor(n));
+      });
+      wrapBadge('clearAppBadge', () => {
+        ipc.send('app-badge-set', 0);
+      });
+    }
   } catch (e) {}
 })();

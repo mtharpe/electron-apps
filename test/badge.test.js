@@ -61,6 +61,42 @@ test('tracks multi-account windows independently and prunes destroyed windows', 
   assert.deepEqual(applied, [1, 2, 0]);
 });
 
+test('setCount applies authoritative unread count without double-counting notifications', () => {
+  const applied = [];
+  const badge = createBadgeTracker({ setBadgeCount: (n) => applied.push(n) });
+  const win = fakeWin({ focused: false });
+
+  // Authoritative count sets the badge immediately; a subsequent banner for the same
+  // window does not double-count it.
+  assert.equal(badge.setCount(win, 2), 2);
+  assert.equal(badge.note(win, 'tag:/messages/t/1'), 2);
+  assert.equal(badge.count(), 2);
+
+  // Focusing the window clears notification keys without wiping a still-nonzero live count.
+  win.state.focused = true;
+  assert.equal(badge.clearWindow(win), 2);
+  // Authoritative updates still apply while focused (e.g. reading 1 of 2 chats).
+  assert.equal(badge.setCount(win, 1), 1);
+  // Reporting 0 clears both explicit and notification-derived state.
+  assert.equal(badge.setCount(win, 0), 0);
+  assert.deepEqual(applied, [2, 1, 0]);
+});
+
+test('removeWindow clears both notification and explicit counts on close and sums across multi-account windows', () => {
+  const applied = [];
+  const badge = createBadgeTracker({ setBadgeCount: (n) => applied.push(n) });
+  const win1 = fakeWin({ focused: false });
+  const win2 = fakeWin({ focused: false });
+
+  // Populate BOTH unread notification keys and an explicit count on win1.
+  assert.equal(badge.note(win1, 'tag:/messages/t/1'), 1);
+  assert.equal(badge.setCount(win1, 3), 3);
+  assert.equal(badge.note(win2, 'id:1'), 4);
+  assert.equal(badge.removeWindow(win1), 1);
+  assert.equal(badge.removeWindow(win2), 0);
+  assert.deepEqual(applied, [1, 3, 4, 1, 0]);
+});
+
 test('createBadgePng returns null for 0 and valid 16x16 RGBA PNG for positive counts', () => {
   assert.equal(createBadgePng(0), null);
   assert.equal(createBadgePng(-3), null);
